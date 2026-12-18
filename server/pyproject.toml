@@ -1,0 +1,25 @@
+[project]
+name = "gcp-monitor-mcp"
+version = "0.1.0"
+description = "Standalone Google Cloud Compute Engine controller, SSH/SFTP workload runner, and Free-Trial credit monitor MCP App for Antigravity"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.25.0",
+    "google-auth>=2.35.0",
+    "google-auth-oauthlib>=1.2.0",
+    "requests>=2.31.0",
+    "paramiko>=3.5.0",
+    "cryptography>=43.0.0",
+    "keyring>=25.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"

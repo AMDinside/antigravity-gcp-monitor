@@ -1,0 +1,25 @@
+# Python / uv
+server/.venv/
+server/__pycache__/
+server/tests/__pycache__/
+server/.pytest_cache/
+*.pyc
+*.pyo
+*.pyd
+.python-version
+
+# Node / UI build deps (keep prebuilt ui/dist/dashboard.html tracked!)
+ui/node_modules/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Local plugin runtime data (never commit credentials or settings)
+plugin_data/
+*.enc
+*.key
+id_ed25519*

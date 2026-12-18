@@ -1,0 +1,14 @@
+{
+  "name": "gcp-monitor",
+  "displayName": "GCP Compute Monitor",
+  "description": "Standalone Google Cloud Compute Engine & Free-Trial credit workbench for Antigravity (no gcloud CLI required): auto-provision Spot/On-Demand CPU & GPU VMs for rendering and simulation, run Shell/Python over SSH, sync files over SFTP, and track $300 welcome-credit burn & expiry.",
+  "version": "0.1.0",
+  "homepage": "https://github.com/AMDinside/antigravity-gcp-monitor",
+  "repository": "https://github.com/AMDinside/antigravity-gcp-monitor",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 GCP Compute Monitor 面板查看迎新赠金余额、过期倒计时与云端实例",
+    "用 Google Cloud 抢占式多核 CPU / GPU 实例帮我跑渲染或仿真任务，跑完下载结果并自动停机",
+    "查一下有没有还在计费的 Google Cloud 实例，有的话帮我停机或删除并确认计算费率归零"
+  ]
+}
