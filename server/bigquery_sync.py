@@ -7,7 +7,8 @@ import re
 from typing import Any, Optional
 
 from google.auth.credentials import Credentials
-from google.auth.transport.requests import AuthorizedSession
+
+from auth_manager import format_network_error, get_authorized_session, request_with_retry
 
 logger = logging.getLogger("gcp-monitor.bigquery")
 
@@ -33,13 +34,21 @@ def _clean_table_ref(raw_ref: str) -> tuple[str, str, Optional[str]]:
 
 
 def _discover_export_table(
-    sess: AuthorizedSession, bq_project: str, dataset: str, timeout: float = 12.0
+    creds: Credentials, bq_project: str, dataset: str, timeout: float = 12.0, account_id: Optional[str] = None
 ) -> str:
-    resp = sess.get(
-        f"{BQ_BASE}/projects/{bq_project}/datasets/{dataset}/tables",
-        params={"maxResults": 50},
-        timeout=timeout,
-    )
+    try:
+        resp = request_with_retry(
+            creds,
+            "GET",
+            f"{BQ_BASE}/projects/{bq_project}/datasets/{dataset}/tables",
+            account_id=account_id,
+            params={"maxResults": 50},
+            timeout=timeout,
+            max_retries=2,
+            total_budget=15.0,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"查询 BigQuery 导出表列表失败: {format_network_error(exc)}") from exc
     if not resp.ok:
         raise RuntimeError(_format_bq_error(resp, bq_project))
     tables = resp.json().get("tables") or []
@@ -81,14 +90,15 @@ def fetch_promotion_credits_from_bigquery(
     export_ref: str,
     query_project_id: str = "",
     timeout: float = 25.0,
+    account_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Query total PROMOTION credit consumption and gross cost from GCP Billing Export."""
     bq_proj, dataset, table = _clean_table_ref(export_ref)
     run_proj = (query_project_id or bq_proj).strip()
-    sess = AuthorizedSession(creds)
+    sess = get_authorized_session(creds, account_id=account_id)
 
     if table is None:
-        table = _discover_export_table(sess, bq_proj, dataset, timeout=timeout)
+        table = _discover_export_table(creds, bq_proj, dataset, timeout=timeout, account_id=account_id)
 
     fq_table = f"{bq_proj}.{dataset}.{table}"
     sql = (
@@ -125,11 +135,19 @@ def fetch_promotion_credits_from_bigquery(
     params: dict[str, Any] = {"timeoutMs": 15000}
     if location:
         params["location"] = location
-    res_resp = sess.get(
-        f"{BQ_BASE}/projects/{run_proj}/queries/{job_id}",
-        params=params,
-        timeout=timeout,
-    )
+    try:
+        res_resp = request_with_retry(
+            creds,
+            "GET",
+            f"{BQ_BASE}/projects/{run_proj}/queries/{job_id}",
+            account_id=account_id,
+            params=params,
+            timeout=timeout,
+            max_retries=2,
+            total_budget=15.0,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"获取 BigQuery 查询结果失败: {format_network_error(exc)}") from exc
     if not res_resp.ok:
         raise RuntimeError(_format_bq_error(res_resp, run_proj))
 

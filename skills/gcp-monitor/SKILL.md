@@ -32,11 +32,14 @@ Use the `gcp-monitor` MCP server tools directly for **all** Google Cloud Compute
 - `run_gcp_shell(command, instance="", zone="", preset="cpu-render-8", spot=True, auto_create=True, auto_stop=False, auto_delete=False, timeout=300, cwd="", env=None)`: Runs a Bash command on the GCE VM over SSH.
 - `run_gcp_python(code="", file_path="", instance="", zone="", preset="cpu-render-8", spot=True, auto_create=True, auto_stop=False, auto_delete=False, timeout=300, env=None)`: Runs inline Python or a local `.py` script on the GCE VM.
 
-### File Sync (SFTP)
+### File Sync (SFTP) & Cloud Storage (GCS)
 - `gcp_list_files(path="~", instance="", zone="")`: Lists remote directory contents with sizes.
 - `gcp_upload_file(local_path, remote_path="", instance="", zone="", preset="cpu-render-8", spot=True, auto_create=True)`: Uploads a local file or entire folder (tar.gz auto-packed & extracted).
 - `gcp_download_file(remote_path, local_path, instance="", zone="")`: Downloads a remote file or folder to local disk.
 - `gcp_delete_file(remote_path, instance="", zone="")`: Deletes a remote file.
+- `list_gcp_buckets(account="")`: Lists Cloud Storage (GCS) buckets in the active project.
+- `mount_gcp_storage(bucket, mount_path="/mnt/gcs", read_only=False, instance="", zone="", account="")`: Mounts a GCS bucket onto a running GCE VM using official `gcsfuse` (auto-installed if missing).
+- `unmount_gcp_storage(mount_path="/mnt/gcs", instance="", zone="", account="")`: Unmounts a `gcsfuse` mount point from the VM.
 
 ### VM Lifecycle
 - `create_gcp_instance(preset="cpu-render-8", name="", zone="", machine_type="", accelerator_type="", accelerator_count=0, spot=True, disk_size_gb=50, disk_type="pd-balanced", max_run_minutes=180, auto_delete_on_max_run=False, startup_packages=None, startup_script="")`: Provisions a GCE VM, injects managed SSH key, ensures SSH firewall rule, waits until SSH is ready, and probes CPU/RAM/GPU/Disk/tools.

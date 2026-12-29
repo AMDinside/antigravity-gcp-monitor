@@ -174,3 +174,89 @@ def estimate_instance_hourly_usd(
         "disk_hourly_usd": disk_hr,
         "total_hourly_usd": round(compute_hr + disk_hr, 4),
     }
+
+
+def normalize_machine_spec(
+    machine_type: str,
+    accelerator_type: str = "",
+    accelerator_count: int = 0,
+    disk_type: str = "pd-balanced",
+) -> tuple[str, str, int, str, list[str]]:
+    """Clamp invalid GCE machine/accelerator/disk combinations before calling instances.insert.
+
+    Prevents HTTP 400 errors (matching Colab Monitor v0.8.0's single-shape clamping):
+    - `c3-*` requires `pd-ssd` or `hyperdisk-balanced` (never `pd-balanced`).
+    - `g2-*` and `a2-*` are pre-bundled accelerator families; drop incompatible extra attachments.
+    Returns (machine_type, accelerator_type, accelerator_count, disk_type, warnings).
+    """
+    mt = (machine_type or "n2-standard-8").strip()
+    acc_type = (accelerator_type or "").strip()
+    acc_cnt = max(0, int(accelerator_count or 0))
+    dt = (disk_type or "pd-balanced").strip()
+    warnings: list[str] = []
+
+    family = mt.lower().split("-", 1)[0]
+    if family == "c3" and dt not in ("pd-ssd", "hyperdisk-balanced"):
+        warnings.append(f"机型 {mt} 不支持 {dt} 系统盘，已自动切换为 pd-ssd")
+        dt = "pd-ssd"
+
+    # Pre-bundled GPU families: g2-* includes L4, a2-* includes A100
+    if family == "g2":
+        if acc_type and acc_type.lower() != "nvidia-l4":
+            warnings.append(f"机型 {mt} 为 L4 专属家族，已忽略不兼容加速器 {acc_type}")
+            acc_type = "nvidia-l4"
+        if acc_cnt <= 0:
+            acc_type = "nvidia-l4"
+            acc_cnt = 2 if mt.lower().endswith("-24") else 1
+    elif family == "a2":
+        if acc_type and "a100" not in acc_type.lower():
+            warnings.append(f"机型 {mt} 为 A100 专属家族，已忽略不兼容加速器 {acc_type}")
+            acc_type = "nvidia-tesla-a100"
+        if acc_cnt <= 0:
+            acc_type = "nvidia-tesla-a100"
+            acc_cnt = 1
+
+    return mt, acc_type, acc_cnt, dt, warnings
+
+
+def evaluate_preset_quota(
+    preset: dict[str, Any], quotas_info: dict[str, Any]
+) -> dict[str, Any]:
+    """Attach quota availability metadata (`quota_ok`, `spot_quota_ok`, `quota_reason`) to a preset."""
+    quotas = (quotas_info or {}).get("quotas") or {}
+    if not quotas:
+        return {"quota_ok": True, "spot_quota_ok": True, "quota_reason": ""}
+
+    vcpus = int(preset.get("vcpus") or 0)
+    acc_cnt = int(preset.get("accelerator_count") or 0)
+    family_metric = str(preset.get("quota_metric") or "")
+    reasons: list[str] = []
+
+    if acc_cnt > 0:
+        g_lim = quotas.get("GPUS_ALL_REGIONS", {}).get("limit")
+        if g_lim is not None and g_lim < acc_cnt:
+            reasons.append(f"GPUS_ALL_REGIONS={int(g_lim)}<{acc_cnt}")
+        if family_metric and family_metric in quotas:
+            f_lim = quotas[family_metric].get("limit", 0)
+            f_use = quotas[family_metric].get("usage", 0)
+            if (f_lim - f_use) < acc_cnt:
+                reasons.append(f"{family_metric} 可用={int(f_lim - f_use)}<{acc_cnt}")
+    else:
+        cpu_total = quotas.get("CPUS")
+        if cpu_total and (cpu_total["limit"] - cpu_total["usage"]) < vcpus:
+            reasons.append(f"CPUS 可用={int(cpu_total['limit'] - cpu_total['usage'])}<{vcpus}")
+        if family_metric and family_metric in quotas:
+            fq = quotas[family_metric]
+            if (fq["limit"] - fq["usage"]) < vcpus:
+                reasons.append(f"{family_metric} 可用={int(fq['limit'] - fq['usage'])}<{vcpus}")
+
+    preempt = quotas.get("PREEMPTIBLE_CPUS")
+    spot_ok = True
+    if preempt is not None and (preempt["limit"] - preempt["usage"]) < vcpus:
+        spot_ok = False
+
+    return {
+        "quota_ok": len(reasons) == 0,
+        "spot_quota_ok": spot_ok,
+        "quota_reason": "，".join(reasons),
+    }

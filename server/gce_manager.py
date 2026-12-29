@@ -10,9 +10,15 @@ from typing import Any, Optional
 from google.auth.credentials import Credentials
 from google.auth.transport.requests import AuthorizedSession
 
-from auth_manager import ensure_ssh_keypair
+from auth_manager import (
+    ensure_ssh_keypair,
+    format_network_error,
+    get_authorized_session,
+    request_with_retry,
+)
 from pricing import (
     estimate_instance_hourly_usd,
+    normalize_machine_spec,
     resolve_preset,
     short_gpu_name,
 )
@@ -62,7 +68,7 @@ def _translate_gce_error(errors: list[dict[str, Any]], context: str = "") -> str
 
 
 def _wait_zone_operation(
-    sess: AuthorizedSession,
+    creds: Credentials,
     project_id: str,
     zone: str,
     op_name: str,
@@ -71,7 +77,7 @@ def _wait_zone_operation(
     deadline = time.monotonic() + timeout
     url = f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/operations/{op_name}"
     while time.monotonic() < deadline:
-        resp = sess.get(url, timeout=15)
+        resp = request_with_retry(creds, "GET", url, timeout=15, max_retries=2, total_budget=15.0)
         if not resp.ok:
             raise RuntimeError(f"查询 Zone 操作失败 ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()
@@ -85,7 +91,7 @@ def _wait_zone_operation(
 
 
 def _wait_global_operation(
-    sess: AuthorizedSession,
+    creds: Credentials,
     project_id: str,
     op_name: str,
     timeout: float = 120.0,
@@ -93,7 +99,7 @@ def _wait_global_operation(
     deadline = time.monotonic() + timeout
     url = f"{COMPUTE_BASE}/projects/{project_id}/global/operations/{op_name}"
     while time.monotonic() < deadline:
-        resp = sess.get(url, timeout=15)
+        resp = request_with_retry(creds, "GET", url, timeout=15, max_retries=2, total_budget=15.0)
         if not resp.ok:
             raise RuntimeError(f"查询全局操作失败 ({resp.status_code}): {resp.text[:300]}")
         data = resp.json()
@@ -107,14 +113,16 @@ def _wait_global_operation(
 
 
 def get_project_and_region_quotas(
-    creds: Credentials, project_id: str, zone: str, timeout: float = 12.0
+    creds: Credentials, project_id: str, zone: str, timeout: float = 12.0, account_id: Optional[str] = None
 ) -> dict[str, Any]:
     """Fetch key CPU, GPU, IP, and SSD quotas from GCE project & region endpoints."""
-    sess = AuthorizedSession(creds)
     region = zone_to_region(zone)
     quotas: dict[str, dict[str, float]] = {}
 
-    r_proj = sess.get(f"{COMPUTE_BASE}/projects/{project_id}", timeout=timeout)
+    r_proj = request_with_retry(
+        creds, "GET", f"{COMPUTE_BASE}/projects/{project_id}",
+        account_id=account_id, timeout=timeout, max_retries=2, total_budget=15.0,
+    )
     if r_proj.ok:
         for q in r_proj.json().get("quotas") or []:
             metric = str(q.get("metric") or "")
@@ -124,7 +132,10 @@ def get_project_and_region_quotas(
                     "usage": float(q.get("usage") or 0),
                 }
 
-    r_reg = sess.get(f"{COMPUTE_BASE}/projects/{project_id}/regions/{region}", timeout=timeout)
+    r_reg = request_with_retry(
+        creds, "GET", f"{COMPUTE_BASE}/projects/{project_id}/regions/{region}",
+        account_id=account_id, timeout=timeout, max_retries=2, total_budget=15.0,
+    )
     if r_reg.ok:
         important = {
             "CPUS",
@@ -249,21 +260,28 @@ def _parse_instance_dict(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_instances(
-    creds: Credentials, project_id: str, timeout: float = 15.0
+    creds: Credentials, project_id: str, timeout: float = 15.0, account_id: Optional[str] = None
 ) -> list[dict[str, Any]]:
-    """List all GCE VM instances across every zone in the project."""
-    sess = AuthorizedSession(creds)
+    """List all GCE VM instances across every zone in the project with Keep-Alive retry."""
     instances: list[dict[str, Any]] = []
     page_token: Optional[str] = None
     while True:
         params: dict[str, Any] = {"maxResults": 200}
         if page_token:
             params["pageToken"] = page_token
-        resp = sess.get(
-            f"{COMPUTE_BASE}/projects/{project_id}/aggregated/instances",
-            params=params,
-            timeout=timeout,
-        )
+        try:
+            resp = request_with_retry(
+                creds,
+                "GET",
+                f"{COMPUTE_BASE}/projects/{project_id}/aggregated/instances",
+                account_id=account_id,
+                params=params,
+                timeout=timeout,
+                max_retries=2,
+                total_budget=15.0,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"查询 GCE 实例列表失败: {format_network_error(exc)}") from exc
         if not resp.ok:
             raise RuntimeError(f"查询 GCE 实例列表失败 ({resp.status_code}): {resp.text[:400]}")
         data = resp.json()
@@ -281,12 +299,11 @@ def list_instances(
 
 
 def get_instance(
-    creds: Credentials, project_id: str, zone: str, instance_name: str, timeout: float = 12.0
+    creds: Credentials, project_id: str, zone: str, instance_name: str, timeout: float = 12.0, account_id: Optional[str] = None
 ) -> dict[str, Any]:
-    sess = AuthorizedSession(creds)
-    resp = sess.get(
-        f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances/{instance_name}",
-        timeout=timeout,
+    resp = request_with_retry(
+        creds, "GET", f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances/{instance_name}",
+        account_id=account_id, timeout=timeout, max_retries=2, total_budget=12.0,
     )
     if not resp.ok:
         raise RuntimeError(f"获取实例 {instance_name} 详情失败 ({resp.status_code}): {resp.text[:300]}")
@@ -295,9 +312,8 @@ def get_instance(
 
 def ensure_ssh_firewall(creds: Credentials, project_id: str) -> None:
     """Ensure a VPC firewall rule allows TCP/22 SSH for instances tagged with gcp-monitor-ssh."""
-    sess = AuthorizedSession(creds)
     fw_url = f"{COMPUTE_BASE}/projects/{project_id}/global/firewalls/{SSH_FIREWALL_NAME}"
-    r_get = sess.get(fw_url, timeout=10)
+    r_get = request_with_retry(creds, "GET", fw_url, timeout=10, max_retries=2, total_budget=12.0)
     if r_get.ok:
         return
     if r_get.status_code != 404:
@@ -314,6 +330,7 @@ def ensure_ssh_firewall(creds: Credentials, project_id: str) -> None:
         "targetTags": [SSH_NETWORK_TAG],
         "allowed": [{"IPProtocol": "tcp", "ports": ["22"]}],
     }
+    sess = get_authorized_session(creds)
     r_ins = sess.post(
         f"{COMPUTE_BASE}/projects/{project_id}/global/firewalls",
         json=body,
@@ -322,7 +339,7 @@ def ensure_ssh_firewall(creds: Credentials, project_id: str) -> None:
     if r_ins.ok:
         op_name = r_ins.json().get("name")
         if op_name:
-            _wait_global_operation(sess, project_id, op_name, timeout=60)
+            _wait_global_operation(creds, project_id, op_name, timeout=60)
     elif r_ins.status_code != 409:
         logger.warning("Could not create SSH firewall rule (%s): %s", r_ins.status_code, r_ins.text[:250])
 
@@ -334,9 +351,9 @@ def ensure_instance_ssh_key(
     _, pub_line = ensure_ssh_keypair()
     target_entry = f"{ssh_user}:{pub_line}"
 
-    sess = AuthorizedSession(creds)
+    sess = get_authorized_session(creds)
     url = f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances/{instance_name}"
-    resp = sess.get(url, timeout=12)
+    resp = request_with_retry(creds, "GET", url, timeout=12, max_retries=2, total_budget=12.0)
     if not resp.ok:
         raise RuntimeError(f"读取实例元数据失败 ({resp.status_code}): {resp.text[:300]}")
     raw = resp.json()
@@ -368,10 +385,10 @@ def ensure_instance_ssh_key(
         raise RuntimeError(f"写入 SSH 公钥元数据失败 ({r_set.status_code}): {r_set.text[:300]}")
     op_name = r_set.json().get("name")
     if op_name:
-        _wait_zone_operation(sess, project_id, zone, op_name, timeout=60)
+        _wait_zone_operation(creds, project_id, zone, op_name, timeout=60)
 
 
-def _resolve_source_image(sess: AuthorizedSession, has_gpu: bool) -> str:
+def _resolve_source_image(creds: Credentials, has_gpu: bool) -> str:
     candidates = (
         [
             "projects/deeplearning-platform-release/global/images/family/common-cu124-ubuntu-2204",
@@ -385,9 +402,12 @@ def _resolve_source_image(sess: AuthorizedSession, has_gpu: bool) -> str:
         ]
     )
     for fam in candidates:
-        r = sess.get(f"{COMPUTE_BASE}/{fam}", timeout=10)
-        if r.ok and r.json().get("selfLink"):
-            return str(r.json()["selfLink"])
+        try:
+            r = request_with_retry(creds, "GET", f"{COMPUTE_BASE}/{fam}", timeout=10, max_retries=1, total_budget=10.0)
+            if r.ok and r.json().get("selfLink"):
+                return str(r.json()["selfLink"])
+        except Exception:
+            continue
     return candidates[-1]
 
 
@@ -414,21 +434,29 @@ def create_instance(
     auto_delete_on_max_run: bool = False,
     startup_packages: Optional[list[str]] = None,
     startup_script: str = "",
+    enable_gcs_scope: bool = False,
     ssh_user: str = DEFAULT_SSH_USER,
 ) -> dict[str, Any]:
     """Provision a new GCE VM configured for SSH/SFTP execution and cost safety."""
     resolved = resolve_preset(preset) if preset else None
-    mt = (machine_type or (resolved["machine_type"] if resolved else "") or "n2-standard-8").strip()
-    acc_type = (accelerator_type or (resolved["accelerator_type"] if resolved else "") or "").strip()
-    acc_cnt = int(accelerator_count if accelerator_count else (resolved["accelerator_count"] if resolved else 0))
+    raw_mt = (machine_type or (resolved["machine_type"] if resolved else "") or "n2-standard-8").strip()
+    raw_acc_type = (accelerator_type or (resolved["accelerator_type"] if resolved else "") or "").strip()
+    raw_acc_cnt = int(accelerator_count if accelerator_count else (resolved["accelerator_count"] if resolved else 0))
+    raw_disk_type = (resolved.get("default_disk_type") if (resolved and disk_type == "pd-balanced") else disk_type) or "pd-balanced"
+
+    mt, acc_type, acc_cnt, disk_type, spec_warnings = normalize_machine_spec(
+        raw_mt, raw_acc_type, raw_acc_cnt, raw_disk_type
+    )
+    for w in spec_warnings:
+        logger.info("Machine spec normalized: %s", w)
 
     has_gpu = bool(acc_type and acc_cnt > 0)
     inst_name = _sanitize_instance_name(name or f"agy-{preset or mt}-{int(time.time()) % 10000}")
     _, pub_line = ensure_ssh_keypair()
     ensure_ssh_firewall(creds, project_id)
 
-    sess = AuthorizedSession(creds)
-    source_image = _resolve_source_image(sess, has_gpu=has_gpu)
+    sess = get_authorized_session(creds)
+    source_image = _resolve_source_image(creds, has_gpu=has_gpu)
 
     metadata_items = [
         {"key": "ssh-keys", "value": f"{ssh_user}:{pub_line}"},
@@ -490,6 +518,17 @@ def create_instance(
                 "acceleratorCount": acc_cnt,
             }
         ]
+    if enable_gcs_scope:
+        body["serviceAccounts"] = [
+            {
+                "email": "default",
+                "scopes": [
+                    "https://www.googleapis.com/auth/devstorage.read_write",
+                    "https://www.googleapis.com/auth/logging.write",
+                    "https://www.googleapis.com/auth/monitoring.write",
+                ],
+            }
+        ]
 
     resp = sess.post(
         f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances",
@@ -507,13 +546,16 @@ def create_instance(
 
     op_name = resp.json().get("name")
     if op_name:
-        _wait_zone_operation(sess, project_id, zone, op_name, timeout=240)
+        _wait_zone_operation(creds, project_id, zone, op_name, timeout=240)
 
-    return get_instance(creds, project_id, zone, inst_name)
+    inst = get_instance(creds, project_id, zone, inst_name)
+    if spec_warnings:
+        inst["warnings"] = spec_warnings
+    return inst
 
 
 def start_instance(creds: Credentials, project_id: str, zone: str, instance_name: str) -> dict[str, Any]:
-    sess = AuthorizedSession(creds)
+    sess = get_authorized_session(creds)
     resp = sess.post(
         f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances/{instance_name}/start",
         json={},
@@ -523,12 +565,12 @@ def start_instance(creds: Credentials, project_id: str, zone: str, instance_name
         raise RuntimeError(f"启动实例 {instance_name} 失败 ({resp.status_code}): {resp.text[:300]}")
     op_name = resp.json().get("name")
     if op_name:
-        _wait_zone_operation(sess, project_id, zone, op_name, timeout=180)
+        _wait_zone_operation(creds, project_id, zone, op_name, timeout=180)
     return get_instance(creds, project_id, zone, instance_name)
 
 
 def stop_instance(creds: Credentials, project_id: str, zone: str, instance_name: str) -> dict[str, Any]:
-    sess = AuthorizedSession(creds)
+    sess = get_authorized_session(creds)
     resp = sess.post(
         f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances/{instance_name}/stop",
         json={},
@@ -538,12 +580,12 @@ def stop_instance(creds: Credentials, project_id: str, zone: str, instance_name:
         raise RuntimeError(f"停机实例 {instance_name} 失败 ({resp.status_code}): {resp.text[:300]}")
     op_name = resp.json().get("name")
     if op_name:
-        _wait_zone_operation(sess, project_id, zone, op_name, timeout=180)
+        _wait_zone_operation(creds, project_id, zone, op_name, timeout=180)
     return get_instance(creds, project_id, zone, instance_name)
 
 
 def delete_instance(creds: Credentials, project_id: str, zone: str, instance_name: str) -> dict[str, Any]:
-    sess = AuthorizedSession(creds)
+    sess = get_authorized_session(creds)
     resp = sess.delete(
         f"{COMPUTE_BASE}/projects/{project_id}/zones/{zone}/instances/{instance_name}",
         timeout=20,
@@ -552,7 +594,7 @@ def delete_instance(creds: Credentials, project_id: str, zone: str, instance_nam
         raise RuntimeError(f"删除实例 {instance_name} 失败 ({resp.status_code}): {resp.text[:300]}")
     op_name = resp.json().get("name")
     if op_name:
-        _wait_zone_operation(sess, project_id, zone, op_name, timeout=240)
+        _wait_zone_operation(creds, project_id, zone, op_name, timeout=240)
     return {"name": instance_name, "zone": zone, "status": "DELETED"}
 
 

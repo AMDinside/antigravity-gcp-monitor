@@ -2,7 +2,7 @@
   "name": "gcp-monitor",
   "displayName": "GCP Compute Monitor",
   "description": "Standalone Google Cloud Compute Engine & Free-Trial credit workbench for Antigravity (no gcloud CLI required): auto-provision Spot/On-Demand CPU & GPU VMs for rendering and simulation, run Shell/Python over SSH, sync files over SFTP, and track $300 welcome-credit burn & expiry.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "homepage": "https://github.com/AMDinside/antigravity-gcp-monitor",
   "repository": "https://github.com/AMDinside/antigravity-gcp-monitor",
   "logo": "assets/logo.svg",

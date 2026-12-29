@@ -33,7 +33,17 @@ const state = {
   createPkgBlender: false,
   createPkgFfmpeg: false,
   createPkgDocker: false,
+  createGcsScope: false,
   createStartupScript: "",
+
+  // GCS mount drawer
+  showGcsModal: false,
+  gcsTargetInstance: "",
+  gcsTargetZone: "",
+  gcsBucketInput: "",
+  gcsMountPath: "/mnt/gcs",
+  gcsReadOnly: false,
+  gcsBuckets: [] as Array<{ name: string; location: string; storage_class: string }>,
 
   // Console & Files
   consoleInstance: "",
@@ -304,6 +314,8 @@ function renderInstanceCard(inst: GceInstance, c: CreditsSummary): string {
     ? `${fmtMoney(inst.total_hourly_local ?? inst.total_hourly_usd, c)}/hr`
     : `磁盘 ${fmtMoney(inst.disk_hourly_local ?? inst.disk_hourly_usd, c, c.decimals === 0 ? 1 : 2)}/hr`;
 
+  const gcs = inst.gcs_mount;
+
   return `
   <div class="inst-card">
     <div class="inst-row">
@@ -311,6 +323,7 @@ function renderInstanceCard(inst: GceInstance, c: CreditsSummary): string {
         <strong>${esc(inst.name)}</strong>
         <span class="pill ${pillCls}">${esc(inst.status)}</span>
         ${inst.spot ? `<span class="pill pill-spot">Spot 抢占式</span>` : ""}
+        ${gcs ? `<span class="pill pill-running">GCS 已挂载: ${esc(gcs.bucket)}</span>` : ""}
         <span class="muted">${esc(inst.zone)}</span>
       </div>
       <div class="row">
@@ -323,6 +336,12 @@ function renderInstanceCard(inst: GceInstance, c: CreditsSummary): string {
       ${isRun ? `
         <button class="btn-sm" data-inst-action="probe" data-name="${esc(inst.name)}" data-zone="${esc(inst.zone)}">探针</button>
         <button class="btn-sm btn-primary" data-open-console="${esc(inst.name)}" data-zone="${esc(inst.zone)}">打开控制台</button>
+        ${gcs ? `
+          <button class="btn-sm btn-success" data-open-gcs-files="${esc(inst.name)}" data-zone="${esc(inst.zone)}" data-path="${esc(gcs.mount_path)}">存储 (${esc(gcs.mount_path)})</button>
+          <button class="btn-sm" data-unmount-gcs="${esc(inst.name)}" data-zone="${esc(inst.zone)}" data-path="${esc(gcs.mount_path)}">卸载 GCS</button>
+        ` : `
+          <button class="btn-sm" data-open-gcs-modal="${esc(inst.name)}" data-zone="${esc(inst.zone)}">挂载 GCS</button>
+        `}
         <button class="btn-sm btn-warn" data-inst-action="stop" data-name="${esc(inst.name)}" data-zone="${esc(inst.zone)}">停机 (保留环境)</button>
       ` : isStopped ? `
         <button class="btn-sm btn-success" data-inst-action="start" data-name="${esc(inst.name)}" data-zone="${esc(inst.zone)}">启动实例</button>
@@ -408,23 +427,31 @@ function renderOverview(snap: Snapshot): string {
         </div>
         <div class="muted" style="margin-bottom:6px">CPU 高核/大内存算力（免费试用可直接启用）：</div>
         <div class="preset-grid">
-          ${cpuPresets.map((p) => `
+          ${cpuPresets.map((p) => {
+            const qBadge = p.quota_ok === false
+              ? `<span class="pill pill-pending">配额不足: ${esc(p.quota_reason || "")}</span>`
+              : (state.createSpot && p.spot_quota_ok === false ? `<span class="pill pill-stopped">Spot=0</span>` : `<span class="pill pill-running">可用</span>`);
+            return `
             <button class="preset-card ${state.createPreset === p.id ? "selected" : ""}" data-preset="${esc(p.id)}">
-              <strong>${esc(p.label)}</strong>
+              <div class="row" style="justify-content:space-between"><strong>${esc(p.label)}</strong>${qBadge}</div>
               <span class="mono">${fmtMoney(state.createSpot ? (p.hourly_spot_local ?? p.hourly_spot_usd) : (p.hourly_ondemand_local ?? p.hourly_ondemand_usd), c)}/hr · ${esc(p.machine_type)}</span>
               <span class="muted">${esc(p.best_for)}</span>
-            </button>
-          `).join("")}
+            </button>`;
+          }).join("")}
         </div>
         <div class="muted" style="margin:10px 0 6px">GPU 加速算力（需正式结算账号且 GPU 配额 &gt; 0）：</div>
         <div class="preset-grid">
-          ${gpuPresets.map((p) => `
+          ${gpuPresets.map((p) => {
+            const qBadge = p.quota_ok === false
+              ? `<span class="pill pill-pending">${esc(p.quota_reason || "配额不足")}</span>`
+              : (state.createSpot && p.spot_quota_ok === false ? `<span class="pill pill-stopped">Spot=0</span>` : `<span class="pill pill-running">可用</span>`);
+            return `
             <button class="preset-card ${state.createPreset === p.id ? "selected" : ""}" data-preset="${esc(p.id)}">
-              <strong>${esc(p.label)}</strong>
+              <div class="row" style="justify-content:space-between"><strong>${esc(p.label)}</strong>${qBadge}</div>
               <span class="mono">${fmtMoney(state.createSpot ? (p.hourly_spot_local ?? p.hourly_spot_usd) : (p.hourly_ondemand_local ?? p.hourly_ondemand_usd), c)}/hr · ${esc(p.machine_type)}</span>
               <span class="muted">${esc(p.best_for)}</span>
-            </button>
-          `).join("")}
+            </button>`;
+          }).join("")}
         </div>
         <div class="grid-3" style="margin-top:10px">
           <div class="col"><label class="muted">实例名（留空自动生成）</label><input id="inp-create-name" value="${esc(state.createName)}" placeholder="agy-render-01" /></div>
@@ -438,6 +465,7 @@ function renderOverview(snap: Snapshot): string {
           <label class="row"><input type="checkbox" id="chk-pkg-blender" ${state.createPkgBlender ? "checked" : ""} /> blender</label>
           <label class="row"><input type="checkbox" id="chk-pkg-ffmpeg" ${state.createPkgFfmpeg ? "checked" : ""} /> ffmpeg</label>
           <label class="row"><input type="checkbox" id="chk-pkg-docker" ${state.createPkgDocker ? "checked" : ""} /> docker.io</label>
+          <label class="row"><input type="checkbox" id="chk-gcs-scope" ${state.createGcsScope ? "checked" : ""} /> 允许 GCS 存储桶读写（用于 gcsfuse 挂载）</label>
         </div>
         <div class="row" style="margin-top:10px;justify-content:space-between">
           <span class="muted">预估计算费用: <b>${fmtMoney(estHrLocal, c)}/hr</b>${estHrLocal > 0 ? `（按当前余量约可连续跑 <b>${(c.remaining / estHrLocal).toFixed(0)}</b> 小时）` : ""}</span>
@@ -585,6 +613,35 @@ function renderSettingsDrawer(snap: Snapshot): string {
   </div>`;
 }
 
+function renderGcsDrawer(): string {
+  if (!state.showGcsModal) return "";
+  return `
+  <div class="drawer-backdrop" id="backdrop-gcs">
+    <div class="drawer">
+      <div class="row" style="justify-content:space-between">
+        <strong>🗄️ 挂载 GCS 存储桶 (gcsfuse)</strong>
+        <button class="btn-sm" id="btn-close-gcs">关闭</button>
+      </div>
+      <div class="muted">目标实例：<span class="mono">${esc(state.gcsTargetInstance)}</span> (${esc(state.gcsTargetZone)})。自动在 VM 上安装官方 <code>gcsfuse</code> 并挂载，无需上传长期密钥。</div>
+      ${state.gcsBuckets.length > 0 ? `
+        <div class="col">
+          <label class="muted">从当前项目存储桶选择：</label>
+          <select id="sel-gcs-bucket">
+            <option value="">-- 选择存储桶 --</option>
+            ${state.gcsBuckets.map((b) => `<option value="${esc(b.name)}" ${b.name === state.gcsBucketInput ? "selected" : ""}>${esc(b.name)} (${esc(b.location)})</option>`).join("")}
+          </select>
+        </div>
+      ` : ""}
+      <div class="col"><label class="muted">存储桶名称（不含 gs://）</label><input id="inp-gcs-bucket" placeholder="my-render-assets" value="${esc(state.gcsBucketInput)}" /></div>
+      <div class="col"><label class="muted">VM 挂载路径</label><input id="inp-gcs-path" value="${esc(state.gcsMountPath)}" /></div>
+      <label class="row"><input type="checkbox" id="chk-gcs-ro" ${state.gcsReadOnly ? "checked" : ""} /> 只读挂载 (read-only)</label>
+      <div class="row">
+        <button class="btn-primary grow" id="btn-confirm-mount-gcs" ${state.busy ? "disabled" : ""}>确认挂载</button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function renderAccountsDrawer(snap: Snapshot): string {
   if (!state.showAccounts) return "";
   return `
@@ -643,6 +700,7 @@ function render() {
     ${state.tab === "overview" ? renderOverview(snap) : renderConsole(snap)}
   </div>
   ${renderSettingsDrawer(snap)}
+  ${renderGcsDrawer()}
   ${renderAccountsDrawer(snap)}
   ${state.toast ? `<div class="toast ${state.toast.kind}">${esc(state.toast.msg)}</div>` : ""}`;
 
@@ -860,6 +918,7 @@ function bindEvents(snap: Snapshot) {
     state.createPkgBlender = (document.getElementById("chk-pkg-blender") as HTMLInputElement)?.checked || false;
     state.createPkgFfmpeg = (document.getElementById("chk-pkg-ffmpeg") as HTMLInputElement)?.checked || false;
     state.createPkgDocker = (document.getElementById("chk-pkg-docker") as HTMLInputElement)?.checked || false;
+    state.createGcsScope = (document.getElementById("chk-gcs-scope") as HTMLInputElement)?.checked || false;
     const pkgs = [
       ...(state.createPkgBlender ? ["blender"] : []),
       ...(state.createPkgFfmpeg ? ["ffmpeg"] : []),
@@ -876,6 +935,7 @@ function bindEvents(snap: Snapshot) {
         disk_size_gb: state.createDiskGb,
         max_run_minutes: state.createMaxRunMin,
         startup_packages: pkgs.length ? pkgs : null,
+        enable_gcs_scope: state.createGcsScope,
       });
       state.showCreate = false;
       applySnapshot(res.snapshot);
@@ -915,6 +975,96 @@ function bindEvents(snap: Snapshot) {
       render();
       void loadFiles();
     };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-gcs-files]").forEach((el) => {
+    el.onclick = () => {
+      state.consoleInstance = el.dataset.openGcsFiles || "";
+      state.consoleZone = el.dataset.zone || "";
+      state.remotePath = el.dataset.path || "/mnt/gcs";
+      state.tab = "console";
+      render();
+      void loadFiles(state.remotePath);
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-gcs-modal]").forEach((el) => {
+    el.onclick = async () => {
+      state.gcsTargetInstance = el.dataset.openGcsModal || "";
+      state.gcsTargetZone = el.dataset.zone || "";
+      state.showGcsModal = true;
+      render();
+      try {
+        const res = await callTool<any>("app_list_gcs_buckets", {});
+        state.gcsBuckets = res.buckets || [];
+        if (state.gcsBuckets.length > 0 && !state.gcsBucketInput) {
+          state.gcsBucketInput = state.gcsBuckets[0].name;
+        }
+        render();
+      } catch (e: any) {
+        showToast(e.message || "读取存储桶列表失败，可手动输入桶名", "info");
+      }
+    };
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-unmount-gcs]").forEach((el) => {
+    el.onclick = async () => {
+      state.busy = true;
+      render();
+      try {
+        applySnapshot(await callTool<Snapshot>("app_unmount_gcs", {
+          mount_path: el.dataset.path || "/mnt/gcs",
+          instance: el.dataset.unmountGcs || "",
+          zone: el.dataset.zone || "",
+        }));
+        showToast("已卸载 GCS 存储桶", "success");
+      } catch (e: any) {
+        showToast(e.message, "error");
+      } finally {
+        state.busy = false;
+        render();
+      }
+    };
+  });
+
+  document.getElementById("btn-close-gcs")?.addEventListener("click", () => {
+    state.showGcsModal = false;
+    render();
+  });
+
+  document.getElementById("sel-gcs-bucket")?.addEventListener("change", (ev) => {
+    const val = (ev.target as HTMLSelectElement).value;
+    if (val) {
+      state.gcsBucketInput = val;
+      const inp = document.getElementById("inp-gcs-bucket") as HTMLInputElement;
+      if (inp) inp.value = val;
+    }
+  });
+
+  document.getElementById("btn-confirm-mount-gcs")?.addEventListener("click", async () => {
+    state.gcsBucketInput = (document.getElementById("inp-gcs-bucket") as HTMLInputElement)?.value.trim() || "";
+    state.gcsMountPath = (document.getElementById("inp-gcs-path") as HTMLInputElement)?.value.trim() || "/mnt/gcs";
+    state.gcsReadOnly = (document.getElementById("chk-gcs-ro") as HTMLInputElement)?.checked || false;
+    if (!state.gcsBucketInput) return showToast("请输入或选择 GCS 存储桶名称", "error");
+    state.busy = true;
+    render();
+    try {
+      const res = await callTool<any>("app_mount_gcs", {
+        bucket: state.gcsBucketInput,
+        mount_path: state.gcsMountPath,
+        read_only: state.gcsReadOnly,
+        instance: state.gcsTargetInstance,
+        zone: state.gcsTargetZone,
+      });
+      state.showGcsModal = false;
+      applySnapshot(res.snapshot);
+      showToast(`已挂载 gs://${state.gcsBucketInput} 到 ${state.gcsMountPath}`, "success");
+    } catch (e: any) {
+      showToast(e.message, "error");
+    } finally {
+      state.busy = false;
+      render();
+    }
   });
 
   document.getElementById("sel-console-inst")?.addEventListener("change", (ev) => {

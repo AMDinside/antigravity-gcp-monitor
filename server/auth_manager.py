@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -47,6 +48,166 @@ _auth_lock = threading.Lock()
 _pending_flow: Optional[InstalledAppFlow] = None
 _pending_client_config: Optional[dict[str, Any]] = None
 _pending_label: str = ""
+_session_pool_lock = threading.Lock()
+_session_pool: dict[str, tuple[str, AuthorizedSession]] = {}
+
+
+def _creds_fingerprint(creds: Any) -> str:
+    return str(
+        getattr(creds, "service_account_email", None)
+        or getattr(creds, "refresh_token", None)
+        or getattr(creds, "token", None)
+        or id(creds)
+    )
+
+
+def _pool_key(creds: Any, account_id: Optional[str] = None) -> str:
+    aid = normalize_account_id(account_id)
+    if aid:
+        return f"acct:{aid}"
+    return f"cred:{_creds_fingerprint(creds)[:32]}"
+
+
+def invalidate_session_pool(account_id: Optional[str] = None) -> None:
+    """Drop cached Keep-Alive AuthorizedSession(s) so the next request opens a clean TLS tunnel."""
+    with _session_pool_lock:
+        if account_id is None:
+            _session_pool.clear()
+        else:
+            aid = normalize_account_id(account_id)
+            _session_pool.pop(f"acct:{aid}", None)
+            _session_pool.pop(aid, None)
+
+
+def get_authorized_session(
+    creds: Credentials,
+    account_id: Optional[str] = None,
+    *,
+    force_new: bool = False,
+) -> AuthorizedSession:
+    """Return a cached Keep-Alive AuthorizedSession keyed by account & credential fingerprint."""
+    key = _pool_key(creds, account_id)
+    fp = _creds_fingerprint(creds)
+    with _session_pool_lock:
+        if not force_new:
+            cached = _session_pool.get(key)
+            if cached is not None and cached[0] == fp:
+                return cached[1]
+        session = AuthorizedSession(creds)
+        _session_pool[key] = (fp, session)
+        return session
+
+
+def _is_transient_transport_error(exc: Exception) -> tuple[bool, bool]:
+    """Return ``(is_retryable, is_timeout)`` for transient proxy/TLS/socket failures."""
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.Timeout,
+        ),
+    ):
+        return True, True
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.SSLError,
+            requests.exceptions.ProxyError,
+            requests.exceptions.ConnectionError,
+        ),
+    ):
+        return True, False
+    msg = str(exc or "").lower()
+    if any(
+        needle in msg
+        for needle in (
+            "unexpected_eof_while_reading",
+            "ssleoferror",
+            "remote end closed connection",
+            "connection aborted",
+            "connection reset",
+        )
+    ):
+        return True, False
+    return False, False
+
+
+def format_network_error(exc: Exception) -> str:
+    """Translate verbose urllib3/OpenSSL TLS & proxy tracebacks into concise Chinese diagnostics."""
+    raw = str(exc or "")
+    low = raw.lower()
+    if isinstance(exc, requests.exceptions.SSLError) or "ssleoferror" in low or "unexpected_eof_while_reading" in low:
+        tag = "SSLEOFError" if "eof" in low else "SSLError"
+        return f"TLS/代理握手中断，请检查代理节点稳定性或切换节点 ({tag})"
+    if isinstance(exc, requests.exceptions.ProxyError) or "proxyerror" in low:
+        return "代理连接失败，请检查本地代理软件是否运行及 HTTPS_PROXY 配置 (ProxyError)"
+    if isinstance(
+        exc,
+        (
+            requests.exceptions.ReadTimeout,
+            requests.exceptions.ConnectTimeout,
+            requests.exceptions.Timeout,
+        ),
+    ) or "timed out" in low:
+        return "连接 Google Cloud 超时，请检查代理延迟或稍后刷新 (Timeout)"
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return "网络连接中断，请检查代理或网络状态 (ConnectionError)"
+    return raw or type(exc).__name__
+
+
+def request_with_retry(
+    creds: Credentials,
+    method: str,
+    url: str,
+    *,
+    account_id: Optional[str] = None,
+    timeout: float = 12.0,
+    max_retries: int = 2,
+    total_budget: float = 15.0,
+    **kwargs: Any,
+) -> requests.Response:
+    """Execute a Google Cloud HTTP request with Keep-Alive pooling and bounded retry on TLS/proxy drops.
+
+    Intended for idempotent read-only requests (HTTP 401/403/4xx responses return immediately without retry).
+    """
+    deadline = time.monotonic() + max(2.0, float(total_budget))
+    retries_allowed = max(0, int(max_retries))
+    backoffs = (0.35, 0.75, 1.35)
+    timeout_retries_used = 0
+    attempt = 0
+    session = get_authorized_session(creds, account_id=account_id)
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if attempt > 0 and remaining <= 0.5:
+            raise TimeoutError("连接 Google Cloud 超时 (Timeout)")
+        read_to = min(float(timeout), max(2.0, remaining))
+        connect_to = min(4.0, read_to)
+        try:
+            return session.request(method, url, timeout=(connect_to, read_to), **kwargs)
+        except Exception as exc:
+            is_retryable, is_timeout = _is_transient_transport_error(exc)
+            if not is_retryable or attempt >= retries_allowed:
+                raise
+            if is_timeout:
+                if timeout_retries_used >= 1:
+                    raise
+                timeout_retries_used += 1
+            delay = backoffs[min(attempt, len(backoffs) - 1)]
+            if time.monotonic() + delay + 1.5 >= deadline:
+                raise
+            logger.debug(
+                "Transient error on %s %s (attempt %d/%d), rotating Keep-Alive session: %s",
+                method,
+                url,
+                attempt + 1,
+                retries_allowed + 1,
+                exc,
+            )
+            attempt += 1
+            time.sleep(delay)
+            session = get_authorized_session(creds, account_id=account_id, force_new=True)
 
 
 def _credentials_dir() -> Path:
@@ -224,6 +385,7 @@ def save_service_account_json(
     project_id = str(info.get("project_id") or "")
     aid = normalize_account_id(client_email)
     _write_keyring(aid, json.dumps(info, ensure_ascii=False))
+    invalidate_session_pool(aid)
     ensure_account_entry(
         aid,
         email=client_email,
@@ -267,6 +429,7 @@ def import_adc_credentials(label: str = "") -> dict[str, Any]:
             payload = adc_path.read_text(encoding="utf-8")
 
     _write_keyring(aid, payload)
+    invalidate_session_pool(aid)
     ensure_account_entry(
         aid,
         email=email,
@@ -330,6 +493,7 @@ def complete_oauth_flow(code_or_redirect_url: str) -> dict[str, Any]:
     email = _fetch_userinfo_email(creds) or "google-user"
     aid = normalize_account_id(email)
     _write_keyring(aid, creds.to_json())
+    invalidate_session_pool(aid)
     ensure_account_entry(aid, email=email, auth_type="oauth2", make_active=True)
     if label:
         rename_account(aid, label)
@@ -413,6 +577,7 @@ def sign_out(account_id: Optional[str] = None) -> None:
     if not target:
         return
     _delete_keyring(target)
+    invalidate_session_pool(target)
 
     def _mutate(s: dict[str, Any]) -> dict[str, Any]:
         accounts = s.get("accounts") or {}
@@ -424,14 +589,24 @@ def sign_out(account_id: Optional[str] = None) -> None:
     update_settings(_mutate)
 
 
-def list_accessible_projects(creds: Credentials, timeout: float = 10.0) -> list[dict[str, Any]]:
+def list_accessible_projects(
+    creds: Credentials, timeout: float = 10.0, account_id: Optional[str] = None
+) -> list[dict[str, Any]]:
     """List ACTIVE GCP projects accessible by the credentials."""
-    sess = AuthorizedSession(creds)
-    resp = sess.get(
-        "https://cloudresourcemanager.googleapis.com/v1/projects",
-        params={"filter": "lifecycleState:ACTIVE", "pageSize": 50},
-        timeout=timeout,
-    )
+    try:
+        resp = request_with_retry(
+            creds,
+            "GET",
+            "https://cloudresourcemanager.googleapis.com/v1/projects",
+            account_id=account_id,
+            params={"filter": "lifecycleState:ACTIVE", "pageSize": 50},
+            timeout=timeout,
+            max_retries=2,
+            total_budget=15.0,
+        )
+    except Exception as exc:
+        logger.warning("Projects list transport error: %s", format_network_error(exc))
+        return []
     if not resp.ok:
         logger.warning("Projects list failed (%s): %s", resp.status_code, resp.text[:300])
         return []
@@ -448,36 +623,53 @@ def list_accessible_projects(creds: Credentials, timeout: float = 10.0) -> list[
 
 
 def _is_service_enabled(
-    sess: AuthorizedSession, project_id: str, service_name: str, timeout: float = 10.0
+    creds: Credentials,
+    project_id: str,
+    service_name: str,
+    timeout: float = 10.0,
+    account_id: Optional[str] = None,
 ) -> Optional[bool]:
     try:
-        resp = sess.get(
+        resp = request_with_retry(
+            creds,
+            "GET",
             f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services/{service_name}",
+            account_id=account_id,
             timeout=timeout,
+            max_retries=2,
+            total_budget=12.0,
         )
         if resp.ok:
             return resp.json().get("state") == "ENABLED"
     except Exception as exc:
-        logger.debug("ServiceUsage check skipped for %s: %s", service_name, exc)
+        logger.debug("ServiceUsage check skipped for %s: %s", service_name, format_network_error(exc))
     return None
 
 
 def get_project_billing_and_api_status(
-    creds: Credentials, project_id: str, timeout: float = 10.0
+    creds: Credentials,
+    project_id: str,
+    timeout: float = 10.0,
+    account_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Check whether Compute Engine API, Cloud Billing API, and Billing linkage are enabled."""
-    sess = AuthorizedSession(creds)
-    compute_enabled = _is_service_enabled(sess, project_id, "compute.googleapis.com", timeout=timeout)
-    billing_api_enabled = _is_service_enabled(sess, project_id, "cloudbilling.googleapis.com", timeout=timeout)
+    compute_enabled = _is_service_enabled(creds, project_id, "compute.googleapis.com", timeout=timeout, account_id=account_id)
+    billing_api_enabled = _is_service_enabled(creds, project_id, "cloudbilling.googleapis.com", timeout=timeout, account_id=account_id)
+    storage_api_enabled = _is_service_enabled(creds, project_id, "storage.googleapis.com", timeout=timeout, account_id=account_id)
     billing_enabled: Optional[bool] = None
     billing_account_name: str = ""
     billing_display_name: str = ""
     billing_open: Optional[bool] = None
 
     try:
-        r_bill = sess.get(
+        r_bill = request_with_retry(
+            creds,
+            "GET",
             f"https://cloudbilling.googleapis.com/v1/projects/{project_id}/billingInfo",
+            account_id=account_id,
             timeout=timeout,
+            max_retries=2,
+            total_budget=12.0,
         )
         if r_bill.ok:
             billing_api_enabled = True
@@ -485,9 +677,14 @@ def get_project_billing_and_api_status(
             billing_enabled = bool(binfo.get("billingEnabled"))
             billing_account_name = str(binfo.get("billingAccountName") or "")
             if billing_account_name:
-                r_ba = sess.get(
+                r_ba = request_with_retry(
+                    creds,
+                    "GET",
                     f"https://cloudbilling.googleapis.com/v1/{billing_account_name}",
+                    account_id=account_id,
                     timeout=timeout,
+                    max_retries=1,
+                    total_budget=8.0,
                 )
                 if r_ba.ok:
                     ba = r_ba.json()
@@ -496,11 +693,12 @@ def get_project_billing_and_api_status(
         elif r_bill.status_code == 403 and "SERVICE_DISABLED" in r_bill.text:
             billing_api_enabled = False
     except Exception as exc:
-        logger.debug("CloudBilling check skipped: %s", exc)
+        logger.debug("CloudBilling check skipped: %s", format_network_error(exc))
 
     return {
         "compute_api_enabled": compute_enabled,
         "billing_api_enabled": billing_api_enabled,
+        "storage_api_enabled": storage_api_enabled,
         "billing_enabled": billing_enabled,
         "billing_account_name": billing_account_name,
         "billing_display_name": billing_display_name,
@@ -509,15 +707,22 @@ def get_project_billing_and_api_status(
 
 
 def enable_project_api(
-    creds: Credentials, project_id: str, service_name: str, timeout: float = 30.0
+    creds: Credentials,
+    project_id: str,
+    service_name: str,
+    timeout: float = 30.0,
+    account_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Enable a Google Cloud service API (e.g. compute.googleapis.com or cloudbilling.googleapis.com)."""
-    sess = AuthorizedSession(creds)
-    resp = sess.post(
-        f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services/{service_name}:enable",
-        json={},
-        timeout=timeout,
-    )
+    sess = get_authorized_session(creds, account_id=account_id)
+    try:
+        resp = sess.post(
+            f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services/{service_name}:enable",
+            json={},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"启用 {service_name} 失败: {format_network_error(exc)}") from exc
     if not resp.ok:
         if resp.status_code == 403:
             raise RuntimeError(

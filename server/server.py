@@ -57,9 +57,16 @@ from gce_manager import (  # noqa: E402
     start_instance,
     stop_instance,
 )
+from gcs_mount import (  # noqa: E402
+    DEFAULT_GCS_MOUNT_PATH,
+    list_gcs_buckets,
+    mount_gcs_on_vm,
+    unmount_gcs_on_vm,
+)
 from pricing import (  # noqa: E402
     CURRENCIES,
     convert_usd,
+    evaluate_preset_quota,
     get_currency_meta,
     list_presets,
     load_machine_catalog,
@@ -250,6 +257,25 @@ def _sync_bq_if_due(
         return None
 
 
+def _set_gcs_mount(account_id: str, zone: str, name: str, mount_info: Optional[dict[str, Any]]) -> None:
+    key = f"{account_id}:{zone}/{name}"
+    def _mutate(s: dict[str, Any]) -> dict[str, Any]:
+        mounts = s.setdefault("gcs_mounts", {})
+        if mount_info is None:
+            mounts.pop(key, None)
+        else:
+            mounts[key] = {**mount_info, "mounted_at": datetime.now(timezone.utc).isoformat()}
+        return s
+    update_settings(_mutate)
+
+
+def _get_gcs_mount(account_id: Optional[str], zone: str, name: str) -> Optional[dict[str, Any]]:
+    if not account_id:
+        return None
+    s = load_settings()
+    return (s.get("gcs_mounts") or {}).get(f"{account_id}:{zone}/{name}")
+
+
 def _collect_snapshot(account: str = "", check_quotas: bool = True) -> dict[str, Any]:
     settings = load_settings()
     prefs = collect_preferences(settings)
@@ -293,21 +319,25 @@ def _collect_snapshot(account: str = "", check_quotas: bool = True) -> dict[str,
     errors: list[str] = []
 
     if project_id:
-        api_status = get_project_billing_and_api_status(creds, project_id)
+        api_status = get_project_billing_and_api_status(creds, project_id, account_id=aid)
         if api_status.get("compute_api_enabled") is False:
             errors.append("当前项目尚未启用 Compute Engine API（compute.googleapis.com），请在面板点击一键启用。")
         else:
             try:
-                instances = list_instances(creds, project_id)
+                instances = list_instances(creds, project_id, account_id=aid)
                 for inst in instances:
                     inst["specs"] = _get_cached_specs(aid, inst["zone"], inst["name"])
                     inst["idle_minutes"] = _get_idle_minutes(inst)
+                    if inst["status"] == "RUNNING":
+                        inst["gcs_mount"] = _get_gcs_mount(aid, inst["zone"], inst["name"])
+                    else:
+                        inst["gcs_mount"] = None
             except Exception as exc:
                 errors.append(str(exc))
 
             if check_quotas:
                 try:
-                    quotas_info = get_project_and_region_quotas(creds, project_id, zone)
+                    quotas_info = get_project_and_region_quotas(creds, project_id, zone, account_id=aid)
                 except Exception as exc:
                     logger.debug("Quota check failed: %s", exc)
     else:
@@ -333,8 +363,10 @@ def _collect_snapshot(account: str = "", check_quotas: bool = True) -> dict[str,
 
     presets_local = []
     for p in catalog.get("presets") or []:
+        q_status = evaluate_preset_quota(p, quotas_info)
         presets_local.append({
             **p,
+            **q_status,
             "hourly_ondemand_local": convert_usd(float(p["hourly_ondemand_usd"]), curr_code, custom_fx),
             "hourly_spot_local": convert_usd(float(p["hourly_spot_usd"]), curr_code, custom_fx),
         })
@@ -676,6 +708,7 @@ async def create_gcp_instance(
     auto_delete_on_max_run: bool = False,
     startup_packages: Optional[list[str]] = None,
     startup_script: str = "",
+    enable_gcs_scope: bool = False,
     account: str = "",
     ctx: Optional[Context] = None,
 ) -> dict[str, Any]:
@@ -709,6 +742,7 @@ async def create_gcp_instance(
         auto_delete_on_max_run=auto_delete_on_max_run,
         startup_packages=startup_packages,
         startup_script=startup_script,
+        enable_gcs_scope=enable_gcs_scope,
     )
     if ctx:
         await ctx.report_progress(2, 3, f"等待实例 {inst['name']} ({inst['nat_ip']}) SSH 就绪...")
@@ -723,6 +757,60 @@ async def create_gcp_instance(
     if ctx:
         await ctx.report_progress(3, 3, f"实例 {inst['name']} 已就绪")
     return {"ok": True, "project_id": project_id, "instance": inst}
+
+
+@mcp.tool(meta=MODEL_AND_APP_META)
+async def list_gcp_buckets(account: str = "") -> dict[str, Any]:
+    """List Google Cloud Storage (GCS) buckets in the active project."""
+    creds, err, aid = load_credentials_for_account(account=account)
+    if creds is None or not aid:
+        raise RuntimeError(err or "未登录 Google Cloud")
+    project_id, _ = _require_project_id(creds, load_settings(), aid)
+    buckets = await asyncio.to_thread(list_gcs_buckets, creds, project_id, aid)
+    return {"ok": True, "project_id": project_id, "buckets": buckets}
+
+
+@mcp.tool(meta=MODEL_AND_APP_META)
+async def mount_gcp_storage(
+    bucket: str,
+    mount_path: str = DEFAULT_GCS_MOUNT_PATH,
+    read_only: bool = False,
+    instance: str = "",
+    zone: str = "",
+    account: str = "",
+) -> dict[str, Any]:
+    """Mount a Google Cloud Storage (GCS) bucket onto a running GCE VM via official gcsfuse."""
+    creds, err, aid = load_credentials_for_account(account=account)
+    if creds is None or not aid:
+        raise RuntimeError(err or "未登录 Google Cloud")
+    project_id, _ = _require_project_id(creds, load_settings(), aid)
+    inst, _ = await asyncio.to_thread(
+        _resolve_or_provision_instance, creds, project_id, aid, zone, instance, auto_create=False
+    )
+    res = await asyncio.to_thread(mount_gcs_on_vm, inst["nat_ip"], bucket, mount_path, read_only)
+    _set_gcs_mount(aid, inst["zone"], inst["name"], {"bucket": res["bucket"], "mount_path": res["mount_path"], "read_only": read_only})
+    _mark_instance_active(f"{inst['zone']}/{inst['name']}")
+    return {**res, "instance": inst["name"], "zone": inst["zone"]}
+
+
+@mcp.tool(meta=MODEL_AND_APP_META)
+async def unmount_gcp_storage(
+    mount_path: str = DEFAULT_GCS_MOUNT_PATH,
+    instance: str = "",
+    zone: str = "",
+    account: str = "",
+) -> dict[str, Any]:
+    """Unmount a GCS gcsfuse mount point from a running GCE VM."""
+    creds, err, aid = load_credentials_for_account(account=account)
+    if creds is None or not aid:
+        raise RuntimeError(err or "未登录 Google Cloud")
+    project_id, _ = _require_project_id(creds, load_settings(), aid)
+    inst, _ = await asyncio.to_thread(
+        _resolve_or_provision_instance, creds, project_id, aid, zone, instance, auto_create=False
+    )
+    res = await asyncio.to_thread(unmount_gcs_on_vm, inst["nat_ip"], mount_path)
+    _set_gcs_mount(aid, inst["zone"], inst["name"], None)
+    return {**res, "instance": inst["name"], "zone": inst["zone"]}
 
 
 @mcp.tool(meta=MODEL_AND_APP_META)
@@ -1210,6 +1298,7 @@ async def app_create_instance(
     max_run_minutes: int = 180,
     startup_packages: Optional[list[str]] = None,
     startup_script: str = "",
+    enable_gcs_scope: bool = False,
 ) -> Any:
     try:
         res = await create_gcp_instance(
@@ -1221,9 +1310,49 @@ async def app_create_instance(
             max_run_minutes=max_run_minutes,
             startup_packages=startup_packages,
             startup_script=startup_script,
+            enable_gcs_scope=enable_gcs_scope,
         )
         snap = await asyncio.to_thread(_collect_snapshot, "", True)
         return {"ok": True, "created": res["instance"], "snapshot": snap}
+    except Exception as exc:
+        return _app_err(exc)
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_list_gcs_buckets() -> Any:
+    try:
+        return await list_gcp_buckets()
+    except Exception as exc:
+        return _app_err(exc)
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_mount_gcs(
+    bucket: str,
+    mount_path: str = DEFAULT_GCS_MOUNT_PATH,
+    read_only: bool = False,
+    instance: str = "",
+    zone: str = "",
+) -> Any:
+    try:
+        res = await mount_gcp_storage(
+            bucket=bucket, mount_path=mount_path, read_only=read_only, instance=instance, zone=zone
+        )
+        snap = await asyncio.to_thread(_collect_snapshot, "", False)
+        return {"ok": True, "mount": res, "snapshot": snap}
+    except Exception as exc:
+        return _app_err(exc)
+
+
+@mcp.tool(meta=APP_ONLY_META)
+async def app_unmount_gcs(
+    mount_path: str = DEFAULT_GCS_MOUNT_PATH,
+    instance: str = "",
+    zone: str = "",
+) -> Any:
+    try:
+        await unmount_gcp_storage(mount_path=mount_path, instance=instance, zone=zone)
+        return await asyncio.to_thread(_collect_snapshot, "", False)
     except Exception as exc:
         return _app_err(exc)
 

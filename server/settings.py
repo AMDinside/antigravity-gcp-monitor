@@ -88,6 +88,7 @@ def _default_settings() -> dict[str, Any]:
             "console_history_limit": DEFAULT_CONSOLE_HISTORY_LIMIT,
         },
         "specs_cache": {},
+        "gcs_mounts": {},
     }
 
 
@@ -148,6 +149,8 @@ def load_settings() -> dict[str, Any]:
             merged["preferences"].update(raw["preferences"])
         if isinstance(raw.get("specs_cache"), dict):
             merged["specs_cache"] = raw["specs_cache"]
+        if isinstance(raw.get("gcs_mounts"), dict):
+            merged["gcs_mounts"] = raw["gcs_mounts"]
         return merged
 
 
@@ -171,6 +174,8 @@ def update_settings(mutator: Any) -> dict[str, Any]:
                         data["preferences"].update(raw["preferences"])
                     if isinstance(raw.get("specs_cache"), dict):
                         data["specs_cache"] = raw["specs_cache"]
+                    if isinstance(raw.get("gcs_mounts"), dict):
+                        data["gcs_mounts"] = raw["gcs_mounts"]
             except Exception as exc:
                 logger.warning("Failed reading settings during update: %s", exc)
         result = mutator(data)

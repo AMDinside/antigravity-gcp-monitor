@@ -13,6 +13,11 @@ export interface MachinePreset {
   hourly_ondemand_local?: number;
   hourly_spot_local?: number;
   free_trial_friendly: boolean;
+  default_disk_type?: string;
+  quota_metric?: string;
+  quota_ok?: boolean;
+  spot_quota_ok?: boolean;
+  quota_reason?: string;
   best_for: string;
 }
 
@@ -67,6 +72,7 @@ export interface GceInstance {
   disk_hourly_local?: number;
   total_hourly_local?: number;
   specs?: InstanceSpecs | null;
+  gcs_mount?: { bucket: string; mount_path: string; read_only?: boolean; mounted_at?: string } | null;
 }
 
 export interface CreditsSummary {

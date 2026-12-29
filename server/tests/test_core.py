@@ -46,7 +46,8 @@ def test_welcome_credit_summary_and_metering(isolated_data_dir: pathlib.Path) ->
     s, delta1 = credits.meter_active_burn(aid, 0.0, now=t1)
     assert delta1 == pytest.approx(1.0, abs=1e-4)
 
-    summary = credits.compute_credit_summary(s, aid, live_hourly_rate_usd=0.25, today=date(2026, 12, 18))
+    today_utc = datetime.now(timezone.utc).date()
+    summary = credits.compute_credit_summary(s, aid, live_hourly_rate_usd=0.25, today=today_utc)
     assert summary["total_usd"] == 300.0
     assert summary["total_spent_usd"] == pytest.approx(1.0, abs=1e-2)
     assert summary["remaining_usd"] == pytest.approx(299.0, abs=1e-2)
@@ -159,3 +160,89 @@ def test_jpy_currency_and_bigquery_reconciliation(isolated_data_dir: pathlib.Pat
     assert summary["tracked_spent"] == 300
     assert summary["total_spent"] == 500
     assert summary["remaining"] == 44500
+
+
+def test_network_resilience_session_pool_and_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+    import auth_manager
+
+    auth_manager.invalidate_session_pool(None)
+
+    class FakeCreds:
+        token = "tok-1"
+        service_account_email = "sa@test.iam"
+
+    created = []
+
+    class FakeResp:
+        def __init__(self, status_code: int) -> None:
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+            self.text = ""
+
+    class FakeSession:
+        def __init__(self, creds):
+            self.id = len(created)
+            self.calls = 0
+            created.append(self)
+
+        def request(self, method, url, **kwargs):
+            self.calls += 1
+            if self.id == 0:
+                raise requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING")
+            return FakeResp(200)
+
+    monkeypatch.setattr(auth_manager, "AuthorizedSession", FakeSession)
+    c = FakeCreds()
+    s1 = auth_manager.get_authorized_session(c, account_id="acct1")
+    s2 = auth_manager.get_authorized_session(c, account_id="acct1")
+    assert s1 is s2
+
+    resp = auth_manager.request_with_retry(c, "GET", "https://example.com", account_id="acct1", max_retries=2, total_budget=10.0)
+    assert resp.ok
+    assert len(created) == 2  # rotated session after SSLEOFError
+
+    msg = auth_manager.format_network_error(requests.exceptions.SSLError("UNEXPECTED_EOF_WHILE_READING"))
+    assert "SSLEOFError" in msg and "代理" in msg
+
+
+def test_machine_normalization_and_quota_eval() -> None:
+    mt, acc, cnt, dt, warns = pricing.normalize_machine_spec("c3-standard-22", "", 0, "pd-balanced")
+    assert mt == "c3-standard-22" and dt == "pd-ssd" and len(warns) == 1
+
+    mt2, acc2, cnt2, dt2, warns2 = pricing.normalize_machine_spec("g2-standard-8", "nvidia-tesla-t4", 0, "pd-balanced")
+    assert acc2 == "nvidia-l4" and cnt2 == 1 and len(warns2) == 1
+
+    quotas = {
+        "quotas": {
+            "CPUS": {"limit": 200, "usage": 0},
+            "C2_CPUS": {"limit": 8, "usage": 0},
+            "C2D_CPUS": {"limit": 100, "usage": 0},
+            "PREEMPTIBLE_CPUS": {"limit": 0, "usage": 0},
+            "GPUS_ALL_REGIONS": {"limit": 0, "usage": 0},
+            "NVIDIA_L4_GPUS": {"limit": 1, "usage": 0},
+        }
+    }
+    p_c2_16 = pricing.resolve_preset("cpu-compute-16")
+    p_c2d_16 = pricing.resolve_preset("cpu-c2d-16")
+    p_l4 = pricing.resolve_preset("gpu-l4")
+    assert p_c2_16 and pricing.evaluate_preset_quota(p_c2_16, quotas)["quota_ok"] is False
+    assert p_c2d_16 and pricing.evaluate_preset_quota(p_c2d_16, quotas)["quota_ok"] is True
+    assert p_c2d_16 and pricing.evaluate_preset_quota(p_c2d_16, quotas)["spot_quota_ok"] is False
+    assert p_l4 and pricing.evaluate_preset_quota(p_l4, quotas)["quota_ok"] is False
+
+
+def test_gcs_mount_helpers() -> None:
+    import gcs_mount
+
+    assert gcs_mount.normalize_mount_path("gcs-assets") == "/mnt/gcs-assets"
+    assert gcs_mount.normalize_mount_path("/mnt/data/") == "/mnt/data"
+    with pytest.raises(ValueError):
+        gcs_mount.normalize_mount_path("/mnt/../etc")
+
+    assert gcs_mount.validate_bucket_name("gs://my-render-bucket/subdir") == "my-render-bucket"
+    with pytest.raises(ValueError):
+        gcs_mount.validate_bucket_name("BAD_BUCKET!")
+
+    cmd = gcs_mount.build_gcsfuse_mount_command("my-render-bucket", "/mnt/gcs", read_only=True)
+    assert "gcsfuse" in cmd and "-o ro" in cmd and "my-render-bucket" in cmd
